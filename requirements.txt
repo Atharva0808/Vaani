@@ -1,0 +1,34 @@
+# Vaani — Hinglish & Indian-Accented Whisper LoRA ASR
+# Core Deep Learning & Audio Stack (Windows + Google Colab T4 compatible)
+
+# Deep Learning & Fine-Tuning
+torch>=2.1.0
+torchaudio>=2.1.0
+transformers>=4.44.0,<5.0.0
+peft>=0.12.0
+accelerate>=0.33.0
+datasets>=2.20.0,<4.0.0
+evaluate>=0.4.2
+safetensors>=0.4.3
+
+# ASR Metrics & Text Transliteration
+jiwer>=3.0.4
+indic-transliteration>=2.3.60
+
+# Audio Processing
+librosa>=0.10.2
+soundfile>=0.12.1
+scipy>=1.11.0
+numpy>=1.26.0,<2.2.0
+imageio-ffmpeg>=0.5.1
+
+# FastAPI Backend Server
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.6
+python-multipart>=0.0.9
+pydantic>=2.8.0
+
+# Visualization & Notebook Utilities
+matplotlib>=3.8.0
+pandas>=2.2.0
+tqdm>=4.66.0

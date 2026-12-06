@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Model Weights & Checkpoints (keep folder structure, ignore large binaries)
+artifacts/*
+!artifacts/.gitkeep
+checkpoints/
+wandb/
+*.zip
+*.bin
+*.safetensors
+*.pt
+*.ckpt
+
+# Hugging Face / Audio caches
+.cache/
+*.wav
+*.mp3
+*.webm
+*.ogg
+
+# Next.js Frontend
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/.env*.local
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
