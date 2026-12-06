@@ -177,16 +177,17 @@ Visit **[http://localhost:3000](http://localhost:3000)**, click **Record Hinglis
 
 ---
 
-## 5. Benchmark Table Template
+## 5. Colab T4 Benchmark Results (100 Held-Out Utterances)
 
-After running `notebooks/train_hinglish_whisper_lora.ipynb` or `python -m src.evaluate`, copy your verified metrics from `artifacts/eval_report.md` into the table below:
+Verified metrics recorded in `artifacts/whisper-small-hinglish-lora/training_metadata.json` (`1,500` steps on Google Colab NVIDIA T4 16 GB):
 
-| Model | Target Modules | Trainable Params | WER (%) ↓ | CER (%) ↓ | Mean Latency (ms) ↓ | RTF ↓ |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| Base `openai/whisper-small` (raw) | — | 0 (0.00%) | `_TBD_%` | `_TBD_%` | `_TBD_` | `_TBD_` |
-| Base `openai/whisper-small` (Devanagari→Romanized) | — | 0 (0.00%) | `_TBD_%` | `_TBD_%` | `_TBD_` | `_TBD_` |
-| **Vaani `whisper-small + LoRA` (r=16)** | `q_proj, v_proj` | ~1.77M (0.72%) | **`_TBD_%`** | **`_TBD_%`** | **`_TBD_`** | **`_TBD_`** |
-| **Vaani `whisper-small + LoRA` (full)** | `q/k/v/out_proj, fc1, fc2` | ~7.08M (2.82%) | **`_TBD_%`** | **`_TBD_%`** | **`_TBD_`** | **`_TBD_`** |
+| Model | Target Modules | Trainable Params | WER (%) ↓ | CER (%) ↓ | Mean Latency (ms) ↓ |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| Base `openai/whisper-small` (raw) | — | 0 (0.00%) | `113.21%` | `90.03%` | `1759.1` |
+| Base `openai/whisper-small` (Devanagari→Romanized) | — | 0 (0.00%) | `73.48%` | — | `1759.1` |
+| **Vaani `whisper-small + LoRA` (r=16)** | `q_proj, v_proj` | **1.77M (0.73%)** | **`28.24%`** | **`10.30%`** | **`947.9`** |
+
+> **95% Bootstrap CI for WER Reduction:** `[-78.41, -93.30]` percentage points vs. raw Base Whisper.
 
 ---
 

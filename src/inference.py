@@ -12,6 +12,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+import inspect
 import io
 import json
 import logging
@@ -28,7 +29,7 @@ import librosa
 import numpy as np
 import soundfile as sf
 import torch
-from peft import PeftModel
+from peft import LoraConfig, PeftModel
 from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
 from src.data_prep import normalize_hinglish_text
@@ -235,6 +236,60 @@ class VaaniASR:
 
         self._load_models(merge_adapter=merge_adapter)
 
+    def _load_processor_safe(self, path: Path) -> WhisperProcessor:
+        """Load WhisperProcessor from `path`, gracefully handling transformers 5.x -> 4.x
+        `extra_special_tokens` list-vs-dict schema differences in `tokenizer_config.json`.
+        """
+        tok_cfg_path = path / "tokenizer_config.json"
+        if tok_cfg_path.exists():
+            try:
+                tok_cfg = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+                if isinstance(tok_cfg.get("extra_special_tokens"), list):
+                    tok_cfg.pop("extra_special_tokens", None)
+                    tok_cfg_path.write_text(
+                        json.dumps(tok_cfg, indent=2, ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+            except Exception as exc:
+                logger.debug("Could not sanitize tokenizer_config.json: %s", exc)
+
+        try:
+            return WhisperProcessor.from_pretrained(str(path))
+        except Exception as exc:
+            logger.warning(
+                "Falling back to canonical '%s' processor due to local/Colab tokenizer version mismatch: %s",
+                self.base_model_id,
+                exc,
+            )
+            return WhisperProcessor.from_pretrained(
+                self.base_model_id, language="English", task="transcribe"
+            )
+
+    def _load_peft_safe(
+        self, base: WhisperForConditionalGeneration, path: Path
+    ) -> PeftModel:
+        """Load PEFT LoRA adapter, stripping any newer-version null/default keys in
+        `adapter_config.json` if local `peft` is older than Colab's `peft`.
+        """
+        cfg_path = path / "adapter_config.json"
+        if cfg_path.exists():
+            try:
+                raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                valid_keys = set(inspect.signature(LoraConfig.__init__).parameters.keys())
+                valid_keys.update({"peft_type", "auto_mapping", "base_model_name_or_path", "revision", "task_type", "inference_mode", "peft_version"})
+                unknown_keys = [k for k in raw_cfg.keys() if k not in valid_keys]
+                if unknown_keys:
+                    for k in unknown_keys:
+                        raw_cfg.pop(k, None)
+                    cfg_path.write_text(
+                        json.dumps(raw_cfg, indent=2, ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+            except Exception as exc:
+                logger.debug("Could not sanitize adapter_config.json: %s", exc)
+
+        return PeftModel.from_pretrained(base, str(path))
+
     def _load_models(self, merge_adapter: bool = False) -> None:
         has_dir = self.adapter_path is not None and self.adapter_path.exists()
         is_peft_adapter = has_dir and (self.adapter_path / "adapter_config.json").exists()
@@ -243,13 +298,13 @@ class VaaniASR:
             or (self.adapter_path / "pytorch_model.bin").exists()
         )
 
-        if is_peft_adapter:
+        if is_peft_adapter and self.adapter_path is not None:
             logger.info("Loading Whisper-small + PEFT LoRA adapter from %s", self.adapter_path)
-            self.processor = WhisperProcessor.from_pretrained(str(self.adapter_path))
+            self.processor = self._load_processor_safe(self.adapter_path)
             base = WhisperForConditionalGeneration.from_pretrained(
                 self.base_model_id, torch_dtype=self.torch_dtype
             )
-            peft_model = PeftModel.from_pretrained(base, str(self.adapter_path))
+            peft_model = self._load_peft_safe(base, self.adapter_path)
             if merge_adapter:
                 self.model = peft_model.merge_and_unload()
                 self.model_mode = "merged_weights"
@@ -257,9 +312,9 @@ class VaaniASR:
                 self.model = peft_model
                 self.model_mode = "peft_adapter"
             self.adapter_loaded = True
-        elif is_merged_weights:
+        elif is_merged_weights and self.adapter_path is not None:
             logger.info("Loading merged fine-tuned Whisper weights from %s", self.adapter_path)
-            self.processor = WhisperProcessor.from_pretrained(str(self.adapter_path))
+            self.processor = self._load_processor_safe(self.adapter_path)
             self.model = WhisperForConditionalGeneration.from_pretrained(
                 str(self.adapter_path), torch_dtype=self.torch_dtype
             )

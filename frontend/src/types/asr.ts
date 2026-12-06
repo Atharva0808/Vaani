@@ -1,13 +1,3 @@
-export interface HealthResponse {
-  status: string;
-  device: string;
-  base_model: string;
-  adapter_path: string;
-  adapter_loaded: boolean;
-  model_mode: string;
-  ffmpeg_available: boolean;
-}
-
 export interface TranscribeResponse {
   hinglish_transcript: string;
   base_whisper_transcript: string | null;
@@ -19,11 +9,4 @@ export interface TranscribeResponse {
   device: string;
   chunks_processed: number;
   model_mode: string;
-}
-
-export interface HistoryEntry {
-  id: string;
-  timestamp: string;
-  sourceLabel: string;
-  result: TranscribeResponse;
 }

@@ -4,29 +4,44 @@
 
 @layer base {
   html {
-    color-scheme: dark;
+    color-scheme: light;
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
 
   body {
-    @apply bg-surface-950 text-zinc-100 antialiased selection:bg-amber-500/30 selection:text-amber-100;
+    @apply bg-paper text-ink selection:bg-marker selection:text-ink;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 }
 
-/* Subtle custom scrollbars for dark mode */
-::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+.paper-grid {
+  background-image: radial-gradient(rgba(20, 19, 17, 0.075) 1px, transparent 1px);
+  background-size: 22px 22px;
 }
 
-::-webkit-scrollbar-track {
-  background: #09090b;
+@keyframes gentle-rise {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
-::-webkit-scrollbar-thumb {
-  background: #27272a;
-  border-radius: 4px;
+@media (prefers-reduced-motion: no-preference) {
+  .animate-rise {
+    animation: gentle-rise 0.45s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  }
 }
 
-::-webkit-scrollbar-thumb:hover {
-  background: #3f3f46;
+details.faq-item > summary {
+  list-style: none;
+}
+
+details.faq-item > summary::-webkit-details-marker {
+  display: none;
 }
