@@ -31,6 +31,7 @@ import soundfile as sf
 import torch
 from peft import LoraConfig, PeftModel
 from peft.tuners.lora.layer import LoraLayer
+from scipy.signal import butter, sosfiltfilt
 from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
 from src.data_prep import normalize_hinglish_text
@@ -103,20 +104,50 @@ def _decode_with_ffmpeg(
             pass
 
 
+HINGLISH_STYLE_PROMPT = (
+    "hello bhai, mera naam atharva hai. aaj ki meeting kitne baje hai? "
+    "kal morning mein deployment push karna hai, server logs check karo."
+)
+
+ORTHOGRAPHY_FIXES = (
+    (r"\bhall?oo+\b", "hello"),
+    (r"\b(mera|tera|uska|apna|tumhara|hamara)\s+nam\b", r"\1 naam"),
+    (r"\bapka\s+nam\b", "aapka naam"),
+)
+
+
+def _clean_hinglish_orthography(text: str) -> str:
+    import re
+
+    out = text
+    for pat, rep in ORTHOGRAPHY_FIXES:
+        out = re.sub(pat, rep, out)
+    return out
+
+
 def _condition_speech_waveform(wav: np.ndarray, sr: int = TARGET_SAMPLE_RATE) -> np.ndarray:
-    """Clean DC offset, trim leading/trailing dead mic silence, and normalize quiet mic gain."""
+    """High-pass filter (<80 Hz rumble/clicks), gentle silence trim, RMS auto-gain for soft
+    speech, and 200ms onset/offset padding so opening consonants are never clipped.
+    """
     wav = np.asarray(wav, dtype=np.float32)
     if wav.size == 0:
         return wav
 
-    # 1. Remove DC offset
     wav = wav - float(np.mean(wav))
 
-    # 2. Trim dead mic silence at start/end while keeping a 150ms safety margin
-    if wav.size > int(0.4 * sr):
+    # 1. 80 Hz Butterworth high-pass removes laptop fan hum & desk/trackpad thumps
+    if wav.size > int(0.15 * sr):
         try:
-            _, idx = librosa.effects.trim(wav, top_db=28)
-            pad = int(0.15 * sr)
+            sos = butter(4, 80.0, btype="highpass", fs=float(sr), output="sos")
+            wav = sosfiltfilt(sos, wav).astype(np.float32)
+        except Exception:
+            pass
+
+    # 2. Gentle trim (42 dB threshold) so soft breathy starts like 'Hello' are never cut
+    if wav.size > int(0.5 * sr):
+        try:
+            _, idx = librosa.effects.trim(wav, top_db=42)
+            pad = int(0.22 * sr)
             start = max(0, int(idx[0]) - pad)
             end = min(wav.size, int(idx[1]) + pad)
             if end - start >= int(0.25 * sr):
@@ -124,11 +155,15 @@ def _condition_speech_waveform(wav: np.ndarray, sr: int = TARGET_SAMPLE_RATE) ->
         except Exception:
             pass
 
-    # 3. Normalize quiet laptop/browser mic levels to clean studio peak (0.88)
-    peak = float(np.max(np.abs(wav)))
-    if 0.008 < peak < 0.85:
-        wav = wav * (0.88 / peak)
+    # 3. 98th-percentile loudness boost with soft tanh limiter (ignores short mouse-click spikes)
+    p98 = float(np.percentile(np.abs(wav), 98))
+    if 0.003 < p98 < 0.55:
+        gain = min(8.0, 0.55 / p98)
+        wav = np.tanh(wav * gain).astype(np.float32)
 
+    # 4. Pad 180ms digital silence at both ends so Whisper never drops the first syllable
+    pad_samples = int(0.18 * sr)
+    wav = np.pad(wav, (pad_samples, pad_samples), mode="constant")
     return np.clip(wav, -1.0, 1.0)
 
 
@@ -372,10 +407,10 @@ class VaaniASR:
 
     def _calibrate_lora_scales(self) -> None:
         """Keep Whisper's wideband 16kHz encoder pristine (avoiding 8kHz telephony overfitting)
-        while scaling decoder LoRA adapters for balanced Romanized Hinglish + English spelling.
+        while gently scaling decoder LoRA adapters so call-center priors don't distort names/English.
         """
         enc_scale = float(os.environ.get("VAANI_ENCODER_LORA_SCALE", "0.0"))
-        dec_scale = float(os.environ.get("VAANI_DECODER_LORA_SCALE", "0.72"))
+        dec_scale = float(os.environ.get("VAANI_DECODER_LORA_SCALE", "0.40"))
         for name, mod in self.model.named_modules():
             if isinstance(mod, LoraLayer) and hasattr(mod, "set_scale"):
                 try:
@@ -444,9 +479,17 @@ class VaaniASR:
             "num_beams": num_beams,
             "repetition_penalty": 1.08,
         }
+        sot_id = self.processor.tokenizer.convert_tokens_to_ids("<|startoftranscript|>")
         if force_english_transcribe:
             gen_kwargs["language"] = "english"
             gen_kwargs["task"] = "transcribe"
+            try:
+                prompt_ids = self.processor.get_prompt_ids(
+                    HINGLISH_STYLE_PROMPT, return_tensors="pt"
+                ).to(self.device)
+                gen_kwargs["prompt_ids"] = prompt_ids
+            except Exception:
+                pass
         else:
             suppress_ids = self._persoarabic_suppress_ids()
             if suppress_ids:
@@ -464,9 +507,12 @@ class VaaniASR:
                 input_features=input_features,
                 **gen_kwargs,
             )
-            text = self.processor.tokenizer.batch_decode(
-                generated_ids, skip_special_tokens=True
-            )[0].strip()
+            seq = generated_ids[0].tolist()
+            if isinstance(sot_id, int) and sot_id in seq:
+                seq = seq[seq.index(sot_id) :]
+            text = self.processor.tokenizer.decode(
+                seq, skip_special_tokens=True
+            ).strip()
             outputs.append(text)
 
         return _merge_chunk_transcripts(outputs)
@@ -503,7 +549,9 @@ class VaaniASR:
         ft_ms = (time.perf_counter() - t0) * 1000.0
 
         hinglish_text = (
-            normalize_hinglish_text(raw_hinglish) if normalize_output else raw_hinglish
+            _clean_hinglish_orthography(normalize_hinglish_text(raw_hinglish))
+            if normalize_output
+            else raw_hinglish
         )
 
         # 2. Optional Base Whisper-small comparison pass

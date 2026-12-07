@@ -8,33 +8,83 @@ import type { TranscribeResponse } from "@/types/asr";
 const API_BASE =
   process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://localhost:8000";
 
-function LiveOscilloscope({ stream }: { stream: MediaStream | null }) {
+/**
+ * Downsample Float32 mono audio buffer to 16 kHz and encode as lossless 16-bit PCM WAV.
+ * Eliminates WebM/Opus consonant muffling and 200ms codec startup clipping.
+ */
+function encodeWav16kMono(chunks: Float32Array[], inputSampleRate: number): Blob {
+  const totalLength = chunks.reduce((acc, c) => acc + c.length, 0);
+  const merged = new Float32Array(totalLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.length;
+  }
+
+  const targetRate = 16000;
+  let samples = merged;
+  if (inputSampleRate !== targetRate && merged.length > 0) {
+    const ratio = inputSampleRate / targetRate;
+    const outLength = Math.max(1, Math.round(merged.length / ratio));
+    samples = new Float32Array(outLength);
+    for (let i = 0; i < outLength; i++) {
+      const srcIdx = i * ratio;
+      const idx0 = Math.floor(srcIdx);
+      const idx1 = Math.min(merged.length - 1, idx0 + 1);
+      const frac = srcIdx - idx0;
+      samples[i] = merged[idx0] * (1 - frac) + merged[idx1] * frac;
+    }
+  }
+
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(buffer);
+  const writeStr = (pos: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(pos + i, str.charCodeAt(i));
+    }
+  };
+
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + samples.length * 2, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, targetRate, true);
+  view.setUint32(28, targetRate * 2, true); // Byte rate
+  view.setUint16(32, 2, true); // Block align
+  view.setUint16(34, 16, true); // 16-bit
+  writeStr(36, "data");
+  view.setUint32(40, samples.length * 2, true);
+
+  let byteOffset = 44;
+  for (let i = 0; i < samples.length; i++) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(
+      byteOffset,
+      clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff,
+      true
+    );
+    byteOffset += 2;
+  }
+
+  return new Blob([buffer], { type: "audio/wav" });
+}
+
+function LiveOscilloscope({ analyser }: { analyser: AnalyserNode | null }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !stream) return;
+    if (!canvas || !analyser) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
     let raf = 0;
-    let audioCtx: AudioContext | null = null;
-    let analyser: AnalyserNode | null = null;
-    let bins: Uint8Array<ArrayBuffer> | null = null;
-
-    try {
-      audioCtx = new AudioContext();
-      const src = audioCtx.createMediaStreamSource(stream);
-      analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 128;
-      analyser.smoothingTimeConstant = 0.78;
-      src.connect(analyser);
-      bins = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
-    } catch {
-      analyser = null;
-    }
-
+    const bins = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
     const stems = 48;
+
     const render = () => {
       const dpr = window.devicePixelRatio || 1;
       const rect = canvas.getBoundingClientRect();
@@ -48,20 +98,22 @@ function LiveOscilloscope({ stream }: { stream: MediaStream | null }) {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, rect.width, rect.height);
 
-      if (analyser && bins) analyser.getByteFrequencyData(bins);
+      analyser.getByteFrequencyData(bins);
 
       const step = rect.width / stems;
       const mid = rect.height / 2;
 
       for (let i = 0; i < stems; i++) {
-        const idx = bins
-          ? Math.min(bins.length - 1, Math.floor((i / stems) * bins.length * 0.72))
-          : 0;
-        const level = bins ? Math.max(0.1, bins[idx] / 255) : 0.12;
+        const idx = Math.min(
+          bins.length - 1,
+          Math.floor((i / stems) * bins.length * 0.72)
+        );
+        // Boost visual sensitivity so soft speaking still registers lively feedback
+        const level = Math.min(1, Math.max(0.1, (bins[idx] / 255) * 1.45));
         const h = Math.max(4, level * (rect.height - 4));
         const x = i * step + step / 2;
 
-        ctx.strokeStyle = level > 0.4 ? "#E5482E" : "#FAF8F4";
+        ctx.strokeStyle = level > 0.32 ? "#E5482E" : "#FAF8F4";
         ctx.lineWidth = 2.2;
         ctx.lineCap = "round";
         ctx.beginPath();
@@ -73,11 +125,8 @@ function LiveOscilloscope({ stream }: { stream: MediaStream | null }) {
     };
 
     render();
-    return () => {
-      cancelAnimationFrame(raf);
-      audioCtx?.close().catch(() => {});
-    };
-  }, [stream]);
+    return () => cancelAnimationFrame(raf);
+  }, [analyser]);
 
   return <canvas ref={canvasRef} className="h-9 w-full" aria-hidden="true" />;
 }
@@ -86,7 +135,7 @@ export function LiveTranscriber() {
   const [isRecording, setIsRecording] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
-  const [stream, setStream] = useState<MediaStream | null>(null);
+  const [analyser, setAnalyser] = useState<AnalyserNode | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
   const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
@@ -101,8 +150,12 @@ export function LiveTranscriber() {
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
-  const recorderRef = useRef<MediaRecorder | null>(null);
-  const chunksRef = useRef<BlobPart[]>([]);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const pcmChunksRef = useRef<Float32Array[]>([]);
+  const sampleRateRef = useRef<number>(16000);
+
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -151,7 +204,7 @@ export function LiveTranscriber() {
           raw.toLowerCase().includes("networkerror")
         ) {
           setBackendOnline(false);
-          setStatusNote("Backend server is not running yet.");
+          setStatusNote("Backend server is currently offline.");
         } else {
           setStatusNote(raw || "Could not transcribe audio.");
         }
@@ -170,47 +223,40 @@ export function LiveTranscriber() {
     }
 
     try {
+      // Enable OS autoGainControl + noiseSuppression so soft laptop-mic speech
+      // is boosted cleanly while background laptop fan hum is suppressed.
       const mediaStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
-          echoCancellation: false,
-          noiseSuppression: false,
           autoGainControl: true,
+          noiseSuppression: true,
+          echoCancellation: true,
         },
       });
-      setStream(mediaStream);
+      streamRef.current = mediaStream;
 
-      const mime =
-        ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus"].find(
-          (t) => MediaRecorder.isTypeSupported(t)
-        ) || "";
-      const rec = mime
-        ? new MediaRecorder(mediaStream, {
-            mimeType: mime,
-            audioBitsPerSecond: 128000,
-          })
-        : new MediaRecorder(mediaStream, { audioBitsPerSecond: 128000 });
+      const audioCtx = new AudioContext();
+      audioCtxRef.current = audioCtx;
+      sampleRateRef.current = audioCtx.sampleRate;
 
-      chunksRef.current = [];
-      rec.ondataavailable = (e) => {
-        if (e.data && e.data.size > 0) chunksRef.current.push(e.data);
+      const source = audioCtx.createMediaStreamSource(mediaStream);
+      const analyserNode = audioCtx.createAnalyser();
+      analyserNode.fftSize = 128;
+      analyserNode.smoothingTimeConstant = 0.78;
+
+      const scriptNode = audioCtx.createScriptProcessor(4096, 1, 1);
+      pcmChunksRef.current = [];
+      scriptNode.onaudioprocess = (ev) => {
+        const channelData = ev.inputBuffer.getChannelData(0);
+        pcmChunksRef.current.push(new Float32Array(channelData));
       };
 
-      rec.onstop = async () => {
-        const finalType = rec.mimeType || "audio/webm";
-        const ext = finalType.includes("ogg") ? ".ogg" : ".webm";
-        const blob = new Blob(chunksRef.current, { type: finalType });
-        const filename = `vaani-${Date.now()}${ext}`;
-        const url = URL.createObjectURL(blob);
+      source.connect(analyserNode);
+      analyserNode.connect(scriptNode);
+      scriptNode.connect(audioCtx.destination);
 
-        setClipMeta({ url, label: "Voice recording" });
-        mediaStream.getTracks().forEach((t) => t.stop());
-        setStream(null);
-        await runTranscription(blob, filename);
-      };
-
-      recorderRef.current = rec;
-      rec.start(200);
+      processorRef.current = scriptNode;
+      setAnalyser(analyserNode);
       setIsRecording(true);
       setElapsedSec(0);
       timerRef.current = setInterval(() => setElapsedSec((s) => s + 1), 1000);
@@ -219,15 +265,34 @@ export function LiveTranscriber() {
     }
   };
 
-  const stopRecording = () => {
+  const stopRecording = async () => {
     if (timerRef.current) {
       clearInterval(timerRef.current);
       timerRef.current = null;
     }
-    if (recorderRef.current && recorderRef.current.state !== "inactive") {
-      recorderRef.current.stop();
-    }
     setIsRecording(false);
+    setAnalyser(null);
+
+    processorRef.current?.disconnect();
+    processorRef.current = null;
+
+    streamRef.current?.getTracks().forEach((t) => t.stop());
+    streamRef.current = null;
+
+    if (audioCtxRef.current) {
+      await audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+
+    if (pcmChunksRef.current.length === 0) return;
+
+    const wavBlob = encodeWav16kMono(pcmChunksRef.current, sampleRateRef.current);
+    pcmChunksRef.current = [];
+    const filename = `vaani-${Date.now()}.wav`;
+    const url = URL.createObjectURL(wavBlob);
+
+    setClipMeta({ url, label: "Voice recording" });
+    await runTranscription(wavBlob, filename);
   };
 
   const handleFile = async (file: File | undefined | null) => {
@@ -248,10 +313,16 @@ export function LiveTranscriber() {
     }
   };
 
-  const clearAll = () => {
+  const handleReset = () => {
+    if (audioRef.current && !audioRef.current.paused) {
+      audioRef.current.pause();
+    }
+    setIsPlayingClip(false);
     setLiveResult(null);
     setClipMeta(null);
     setStatusNote(null);
+    setCopied(false);
+    setElapsedSec(0);
   };
 
   const formatTime = (s: number) =>
@@ -264,6 +335,11 @@ export function LiveTranscriber() {
   const diffTokens = liveResult
     ? computeWordDiff(baseTranscript, vaaniTranscript)
     : [];
+
+  const canReset =
+    !isRecording &&
+    !isProcessing &&
+    Boolean(liveResult || clipMeta || statusNote);
 
   const copyTranscript = async () => {
     if (!vaaniTranscript) return;
@@ -297,7 +373,7 @@ export function LiveTranscriber() {
       {/* Top Machined Field Recorder Unit */}
       <div className="rounded-[20px] bg-deck px-5 py-4 text-[#FAF8F4] shadow-deck sm:px-6 sm:py-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          {/* Left: Record + Upload */}
+          {/* Left: Record + Upload + Reset */}
           <div className="flex flex-wrap items-center gap-2.5">
             {!isRecording ? (
               <button
@@ -347,6 +423,24 @@ export function LiveTranscriber() {
               <span>Upload audio</span>
             </button>
 
+            <button
+              type="button"
+              disabled={!canReset}
+              onClick={handleReset}
+              className="inline-flex h-10 items-center gap-2 rounded-full border border-deck-line bg-deck-raised px-4 text-[14px] text-[#D4CFC7] transition-colors hover:border-[#46433E] hover:text-white disabled:cursor-not-allowed disabled:opacity-35"
+            >
+              <svg width="13" height="13" viewBox="0 0 14 14" fill="none">
+                <path
+                  d="M2.5 7A4.5 4.5 0 1 1 3.8 10.2M2.5 10.5V7.5H5.5"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              <span>Reset</span>
+            </button>
+
             <input
               ref={fileInputRef}
               type="file"
@@ -359,7 +453,7 @@ export function LiveTranscriber() {
             />
           </div>
 
-          {/* Right: Playback pill (if clip captured) + Quiet Engine LED */}
+          {/* Right: Playback pill + Engine LED */}
           <div className="flex items-center gap-3">
             {clipMeta && (
               <div className="flex items-center gap-2">
@@ -390,13 +484,6 @@ export function LiveTranscriber() {
                     {clipMeta.label}
                   </span>
                 </button>
-                <button
-                  type="button"
-                  onClick={clearAll}
-                  className="text-[12.5px] text-[#8A857D] hover:text-white"
-                >
-                  Clear
-                </button>
               </div>
             )}
 
@@ -426,7 +513,7 @@ export function LiveTranscriber() {
         {/* Live Oscilloscope Strip */}
         <div className="mt-4 flex min-h-[48px] items-center justify-between gap-3 rounded-xl border border-deck-line bg-[#100F0E] px-4 py-2.5">
           {isRecording ? (
-            <LiveOscilloscope stream={stream} />
+            <LiveOscilloscope analyser={analyser} />
           ) : (
             <>
               <p className="text-[13.5px] text-[#A8A29A]">
@@ -436,17 +523,17 @@ export function LiveTranscriber() {
                   ? statusNote
                   : liveResult
                   ? `Transcribed ${liveResult.audio_duration_s.toFixed(1)}s audio`
-                  : "Hit Record and speak in Hindi + English, or drop a .wav / .mp3 / .webm file."}
+                  : "Hit Record and speak normally in Hindi + English, or drop an audio file."}
               </p>
               <span className="shrink-0 font-mono text-[12px] tabular-nums text-[#6E6A63]">
-                16 kHz mono
+                16 kHz WAV
               </span>
             </>
           )}
         </div>
       </div>
 
-      {/* Bottom Twin Paper Transcript Sheets (100% Real Output Only) */}
+      {/* Bottom Twin Paper Transcript Sheets */}
       <div className="mt-2.5 grid grid-cols-1 gap-2.5 md:grid-cols-2">
         {/* Left Paper Card: Stock Whisper */}
         <div className="flex min-h-[148px] flex-col justify-between rounded-[18px] bg-paper-card p-5 shadow-card sm:p-6">
