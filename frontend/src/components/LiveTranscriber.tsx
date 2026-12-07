@@ -173,8 +173,9 @@ export function LiveTranscriber() {
       const mediaStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true,
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: true,
         },
       });
       setStream(mediaStream);
@@ -184,8 +185,11 @@ export function LiveTranscriber() {
           (t) => MediaRecorder.isTypeSupported(t)
         ) || "";
       const rec = mime
-        ? new MediaRecorder(mediaStream, { mimeType: mime })
-        : new MediaRecorder(mediaStream);
+        ? new MediaRecorder(mediaStream, {
+            mimeType: mime,
+            audioBitsPerSecond: 128000,
+          })
+        : new MediaRecorder(mediaStream, { audioBitsPerSecond: 128000 });
 
       chunksRef.current = [];
       rec.ondataavailable = (e) => {

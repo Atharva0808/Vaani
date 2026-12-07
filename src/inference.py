@@ -30,6 +30,7 @@ import numpy as np
 import soundfile as sf
 import torch
 from peft import LoraConfig, PeftModel
+from peft.tuners.lora.layer import LoraLayer
 from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
 from src.data_prep import normalize_hinglish_text
@@ -102,6 +103,35 @@ def _decode_with_ffmpeg(
             pass
 
 
+def _condition_speech_waveform(wav: np.ndarray, sr: int = TARGET_SAMPLE_RATE) -> np.ndarray:
+    """Clean DC offset, trim leading/trailing dead mic silence, and normalize quiet mic gain."""
+    wav = np.asarray(wav, dtype=np.float32)
+    if wav.size == 0:
+        return wav
+
+    # 1. Remove DC offset
+    wav = wav - float(np.mean(wav))
+
+    # 2. Trim dead mic silence at start/end while keeping a 150ms safety margin
+    if wav.size > int(0.4 * sr):
+        try:
+            _, idx = librosa.effects.trim(wav, top_db=28)
+            pad = int(0.15 * sr)
+            start = max(0, int(idx[0]) - pad)
+            end = min(wav.size, int(idx[1]) + pad)
+            if end - start >= int(0.25 * sr):
+                wav = wav[start:end]
+        except Exception:
+            pass
+
+    # 3. Normalize quiet laptop/browser mic levels to clean studio peak (0.88)
+    peak = float(np.max(np.abs(wav)))
+    if 0.008 < peak < 0.85:
+        wav = wav * (0.88 / peak)
+
+    return np.clip(wav, -1.0, 1.0)
+
+
 def load_audio_16k_mono(
     source: Union[str, Path, bytes, np.ndarray],
     filename: Optional[str] = None,
@@ -115,7 +145,7 @@ def load_audio_16k_mono(
             wav = np.mean(wav, axis=-1)
         if orig_sr and orig_sr != target_sr:
             wav = librosa.resample(wav, orig_sr=orig_sr, target_sr=target_sr)
-        return np.clip(wav, -1.0, 1.0), target_sr
+        return _condition_speech_waveform(wav, target_sr), target_sr
 
     if isinstance(source, (str, Path)):
         path = Path(source)
@@ -140,7 +170,7 @@ def load_audio_16k_mono(
                 wav = np.mean(wav, axis=-1)
             if sr != target_sr:
                 wav = librosa.resample(wav, orig_sr=sr, target_sr=target_sr)
-            return np.clip(wav, -1.0, 1.0), target_sr
+            return _condition_speech_waveform(wav, target_sr), target_sr
         except Exception:
             pass
 
@@ -148,7 +178,7 @@ def load_audio_16k_mono(
     try:
         wav = _decode_with_ffmpeg(raw_bytes, suffix=suffix, target_sr=target_sr)
         if wav.size > 0:
-            return np.clip(wav, -1.0, 1.0), target_sr
+            return _condition_speech_waveform(wav, target_sr), target_sr
     except Exception as ffmpeg_err:
         logger.debug("ffmpeg decode failed (%s), trying librosa fallback.", ffmpeg_err)
         # Final fallback via librosa on temp file
@@ -157,7 +187,7 @@ def load_audio_16k_mono(
             tmp_path = tmp.name
         try:
             wav, _ = librosa.load(tmp_path, sr=target_sr, mono=True)
-            return np.clip(wav.astype(np.float32), -1.0, 1.0), target_sr
+            return _condition_speech_waveform(wav.astype(np.float32), target_sr), target_sr
         except Exception as librosa_err:
             raise RuntimeError(
                 f"Unable to decode audio '{filename or suffix}'. "
@@ -288,7 +318,7 @@ class VaaniASR:
             except Exception as exc:
                 logger.debug("Could not sanitize adapter_config.json: %s", exc)
 
-        return PeftModel.from_pretrained(base, str(path))
+        return PeftModel.from_pretrained(base, str(path), torch_device=self.device)
 
     def _load_models(self, merge_adapter: bool = False) -> None:
         has_dir = self.adapter_path is not None and self.adapter_path.exists()
@@ -310,6 +340,7 @@ class VaaniASR:
                 self.model_mode = "merged_weights"
             else:
                 self.model = peft_model
+                self._calibrate_lora_scales()
                 self.model_mode = "peft_adapter"
             self.adapter_loaded = True
         elif is_merged_weights and self.adapter_path is not None:
@@ -338,6 +369,29 @@ class VaaniASR:
 
         self.model.to(self.device)
         self.model.eval()
+
+    def _calibrate_lora_scales(self) -> None:
+        """Keep Whisper's wideband 16kHz encoder pristine (avoiding 8kHz telephony overfitting)
+        while scaling decoder LoRA adapters for balanced Romanized Hinglish + English spelling.
+        """
+        enc_scale = float(os.environ.get("VAANI_ENCODER_LORA_SCALE", "0.0"))
+        dec_scale = float(os.environ.get("VAANI_DECODER_LORA_SCALE", "0.72"))
+        for name, mod in self.model.named_modules():
+            if isinstance(mod, LoraLayer) and hasattr(mod, "set_scale"):
+                try:
+                    mod.set_scale("default", enc_scale if ".encoder." in name else dec_scale)
+                except Exception:
+                    pass
+
+    def _persoarabic_suppress_ids(self) -> List[int]:
+        """Prevent Stock Whisper from mis-identifying spoken Indian Hindi as Urdu/Arabic script."""
+        ids: List[int] = []
+        unk_id = self.processor.tokenizer.unk_token_id
+        for tok in ("<|ur|>", "<|ar|>", "<|fa|>", "<|ps|>", "<|sd|>"):
+            tid = self.processor.tokenizer.convert_tokens_to_ids(tok)
+            if isinstance(tid, int) and tid != unk_id and tid >= 0:
+                ids.append(tid)
+        return ids
 
     def _get_base_model_for_merged(self) -> WhisperForConditionalGeneration:
         """Lazily load Base Whisper-small only when weights are pre-merged and base comparison is requested."""
@@ -380,7 +434,7 @@ class VaaniASR:
         model: Any,
         chunks: List[np.ndarray],
         sr: int = TARGET_SAMPLE_RATE,
-        num_beams: int = 1,
+        num_beams: int = 3,
         max_new_tokens: int = 225,
         force_english_transcribe: bool = True,
     ) -> str:
@@ -388,10 +442,16 @@ class VaaniASR:
         gen_kwargs: dict[str, Any] = {
             "max_new_tokens": max_new_tokens,
             "num_beams": num_beams,
+            "repetition_penalty": 1.08,
         }
         if force_english_transcribe:
             gen_kwargs["language"] = "english"
             gen_kwargs["task"] = "transcribe"
+        else:
+            suppress_ids = self._persoarabic_suppress_ids()
+            if suppress_ids:
+                base_sup = list(getattr(model.generation_config, "suppress_tokens", None) or [])
+                gen_kwargs["suppress_tokens"] = sorted(set(base_sup + suppress_ids))
 
         for segment in chunks:
             inputs = self.processor.feature_extractor(
@@ -420,7 +480,7 @@ class VaaniASR:
         normalize_output: bool = True,
         chunk_length_s: float = 28.0,
         stride_s: float = 3.0,
-        num_beams: int = 1,
+        num_beams: int = 3,
     ) -> TranscriptionResult:
         """Transcribe an audio clip into Romanized Hinglish (optionally comparing with Base Whisper)."""
         wav, sr = load_audio_16k_mono(audio_source, filename=filename, orig_sr=orig_sr)
