@@ -11,6 +11,7 @@ Includes:
 
 from __future__ import annotations
 
+import copy
 import inspect
 import os
 import re
@@ -66,8 +67,8 @@ if hasattr(peft.peft_model, "infer_device"):
     setattr(peft.peft_model, "infer_device", lambda: "cpu")
 
 HINGLISH_STYLE_PROMPT = (
-    "hello bhai, mera naam atharva hai. aaj ki meeting kitne baje hai? "
-    "kal morning mein deployment push karna hai, server logs check karo."
+    "hello bhai, mera naam atharva hai. aaj subah ya kal shaam ko gym chalna hai? "
+    "phir direct ghar jaana hai, morning mein deployment push karna hai."
 )
 
 ORTHOGRAPHY_FIXES = (
@@ -108,9 +109,11 @@ def _conditioned_load_audio(*args: Any, **kwargs: Any):
             except Exception:
                 pass
         p98 = float(np.percentile(np.abs(wav), 98))
-        if 0.003 < p98 < 0.55:
-            gain = min(8.0, 0.55 / p98)
-            wav = np.tanh(wav * gain).astype(np.float32)
+        peak = float(np.max(np.abs(wav)))
+        if 0.003 < p98 < 0.48 and peak > 1e-5:
+            gain = min(6.0, 0.48 / p98, 0.94 / peak)
+            if gain > 1.0:
+                wav = (wav * gain).astype(np.float32)
         pad_samples = int(0.18 * sr)
         wav = np.pad(wav, (pad_samples, pad_samples), mode="constant")
         wav = np.clip(wav, -1.0, 1.0)
@@ -166,9 +169,16 @@ def _apply_engine_patches(engine: VaaniASR) -> VaaniASR:
                 gen_kwargs["prompt_ids"] = prompt_ids
             except Exception:
                 pass
-        elif suppress_script_ids:
-            base_sup = list(getattr(model.generation_config, "suppress_tokens", None) or [])
-            gen_kwargs["suppress_tokens"] = sorted(set(base_sup + suppress_script_ids))
+        else:
+            gen_cfg = copy.deepcopy(model.generation_config)
+            lang_to_id = getattr(gen_cfg, "lang_to_id", None)
+            if isinstance(lang_to_id, dict):
+                for tok in ("<|ur|>", "<|ar|>", "<|fa|>", "<|ps|>", "<|sd|>"):
+                    lang_to_id.pop(tok, None)
+            if suppress_script_ids:
+                base_sup = list(getattr(gen_cfg, "suppress_tokens", None) or [])
+                gen_cfg.suppress_tokens = sorted(set(base_sup + suppress_script_ids))
+            gen_kwargs["generation_config"] = gen_cfg
 
         for segment in chunks:
             inputs = engine.processor.feature_extractor(

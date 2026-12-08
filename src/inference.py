@@ -12,6 +12,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+import copy
 import inspect
 import io
 import json
@@ -105,8 +106,8 @@ def _decode_with_ffmpeg(
 
 
 HINGLISH_STYLE_PROMPT = (
-    "hello bhai, mera naam atharva hai. aaj ki meeting kitne baje hai? "
-    "kal morning mein deployment push karna hai, server logs check karo."
+    "hello bhai, mera naam atharva hai. aaj subah ya kal shaam ko gym chalna hai? "
+    "phir direct ghar jaana hai, morning mein deployment push karna hai."
 )
 
 ORTHOGRAPHY_FIXES = (
@@ -155,11 +156,13 @@ def _condition_speech_waveform(wav: np.ndarray, sr: int = TARGET_SAMPLE_RATE) ->
         except Exception:
             pass
 
-    # 3. 98th-percentile loudness boost with soft tanh limiter (ignores short mouse-click spikes)
+    # 3. 98th-percentile linear RMS/peak boost (no nonlinear tanh distortion on nasal /m/ vs /n/)
     p98 = float(np.percentile(np.abs(wav), 98))
-    if 0.003 < p98 < 0.55:
-        gain = min(8.0, 0.55 / p98)
-        wav = np.tanh(wav * gain).astype(np.float32)
+    peak = float(np.max(np.abs(wav)))
+    if 0.003 < p98 < 0.48 and peak > 1e-5:
+        gain = min(6.0, 0.48 / p98, 0.94 / peak)
+        if gain > 1.0:
+            wav = (wav * gain).astype(np.float32)
 
     # 4. Pad 180ms digital silence at both ends so Whisper never drops the first syllable
     pad_samples = int(0.18 * sr)
@@ -428,6 +431,21 @@ class VaaniASR:
                 ids.append(tid)
         return ids
 
+    def _clean_stock_generation_config(self, model: Any) -> Any:
+        """Return a generation_config copy with Perso-Arabic language IDs removed from
+        `lang_to_id` so `detect_language()` never routes Indian speech into Urdu/Arabic script.
+        """
+        gen_cfg = copy.deepcopy(model.generation_config)
+        lang_to_id = getattr(gen_cfg, "lang_to_id", None)
+        if isinstance(lang_to_id, dict):
+            for tok in ("<|ur|>", "<|ar|>", "<|fa|>", "<|ps|>", "<|sd|>"):
+                lang_to_id.pop(tok, None)
+        suppress_ids = self._persoarabic_suppress_ids()
+        if suppress_ids:
+            base_sup = list(getattr(gen_cfg, "suppress_tokens", None) or [])
+            gen_cfg.suppress_tokens = sorted(set(base_sup + suppress_ids))
+        return gen_cfg
+
     def _get_base_model_for_merged(self) -> WhisperForConditionalGeneration:
         """Lazily load Base Whisper-small only when weights are pre-merged and base comparison is requested."""
         if self._separate_base_model is None:
@@ -491,10 +509,7 @@ class VaaniASR:
             except Exception:
                 pass
         else:
-            suppress_ids = self._persoarabic_suppress_ids()
-            if suppress_ids:
-                base_sup = list(getattr(model.generation_config, "suppress_tokens", None) or [])
-                gen_kwargs["suppress_tokens"] = sorted(set(base_sup + suppress_ids))
+            gen_kwargs["generation_config"] = self._clean_stock_generation_config(model)
 
         for segment in chunks:
             inputs = self.processor.feature_extractor(
